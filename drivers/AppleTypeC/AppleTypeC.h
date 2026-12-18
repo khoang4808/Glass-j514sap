@@ -54,6 +54,11 @@ typedef struct _APPLE_TYPEC_PORT_STATE {
     uint32_t        ProxyPlugSettleTicks;
     uint32_t        ProxyUfpSwapAttempts;
     uint32_t        ProxyUfpSwapCooldown;
+    uint32_t        ProxyUnplugStreakTicks;
+    uint32_t        ProxyGaidWaitTicks;
+    uint32_t        ProxyGaidWakeRetries;
+    BOOLEAN         ProxyGaidAttempted;
+    BOOLEAN         ProxyGaidNeedsWake;
     uint8_t         ProxyUsb2State;
 
     /* DisplayPort Alt Mode state */

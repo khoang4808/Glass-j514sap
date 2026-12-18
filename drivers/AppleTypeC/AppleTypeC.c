@@ -1565,6 +1565,47 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
         return;
     }
 
+    /*
+     * After a bounded HPM cold reset ("Gaid") on a proxy-shared port, pause SPMI
+     * polling while Ace3 reloads APP firmware in S5/Rd-only sink state so the peer
+     * host attaches as SRC/DFP, then wake HPM0 back to S0 ("SSPS 0").
+     */
+    if (Port->ProxyUsb4Only && Port->ProxyGaidNeedsWake) {
+        if (Port->ProxyGaidWaitTicks > 0u) {
+            Port->ProxyGaidWaitTicks--;
+            return;
+        }
+        if (NT_SUCCESS(SpmiWakeup(Ctx, Port->SpmiBus, Port->HpmUsid))) {
+            Port->HpmAwake = TRUE;
+        }
+        uint32_t wakeMode = 0;
+        NTSTATUS modeSt = Ace3ReadReg(Ctx, Port, ACE3_REG_MODE, (uint8_t *)&wakeMode, 4);
+        if (NT_SUCCESS(modeSt) && wakeMode == 0x20505041u /* 'APP ' */) {
+            uint8_t pstate = 0xFF;
+            if (NT_SUCCESS(Ace3ReadReg(Ctx, Port, ACE3_REG_POWER_STATE, &pstate, 1)) && pstate != 0u) {
+                uint8_t s0 = 0u;
+                NTSTATUS sspsSt = Ace3Exec4cc(Ctx, Port, "SSPS", &s0, 1, NULL, 0);
+                TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                          "port%u (proxy-usb4): post-Gaid SSPS 0 wake (prev pstate=0x%02x) st=0x%08x\n",
+                          Port->PortIndex, pstate, sspsSt);
+            }
+            Port->ProxyGaidNeedsWake   = FALSE;
+            Port->ProxyGaidWakeRetries = 0u;
+            /* Force proxy state re-evaluation so Aura receives REATTACH on the new link. */
+            Port->ProxyUsb2State       = 0u;
+        } else if (Port->ProxyGaidWakeRetries < 12u) {
+            Port->ProxyGaidWakeRetries++;
+            return;
+        } else {
+            TYPEC_LOG(DPFLTR_WARNING_LEVEL,
+                      "port%u (proxy-usb4): post-Gaid APP wait timed out (st=0x%08x mode=0x%08x)\n",
+                      Port->PortIndex, modeSt, wakeMode);
+            Port->ProxyGaidNeedsWake   = FALSE;
+            Port->ProxyGaidWakeRetries = 0u;
+            Port->ProxyUsb2State       = 0u;
+        }
+    }
+
     uint32_t modeCc = 0, status = 0, dataStatus = 0, pwrStatus = 0, activePdo = 0;
     uint32_t vid = 0, pid = 0;
     uint8_t  evBuf[11] = { 0 };
@@ -1605,19 +1646,29 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
     /*
      * On a proxy-shared port, Aura runs a USB2 DWC3 device gadget (CDC serial)
      * rather than a guest xHCI host. When two awake DRP hosts connect after an
-     * untethered boot, Ace3 may negotiate DFP (host) data role, leaving the
-     * attached host in UFP so it never enumerates Aura's CDC device. Request a
-     * USB-PD data-role swap to UFP ("SWUF") -- and if rejected while sourcing
-     * power, a power-role swap to sink ("SWSk") -- only when an actual USB2
-     * connection is active (never on charge-only or USB4/TBT links), bounding
-     * retries so non-DRP peripherals never loop.
+     * untethered boot or cable replug, Ace3 may negotiate DFP (host) data role,
+     * leaving the attached host in UFP so it never enumerates Aura's CDC device.
+     * Request a bounded USB-PD data-role swap to UFP ("SWUF") -- and if rejected
+     * while sourcing power, a power-role swap to sink ("SWSk") -- only when an
+     * actual USB2 connection is active (never on charge-only or USB4/TBT links).
+     * If a sinking peer (SNK/DFP, e.g. an awake macOS host) rejects SWUF, fall
+     * back once per physical attach to a bounded HPM cold reset ("Gaid") so the
+     * peer re-attaches as SRC/DFP while Ace3 reloads in Rd-only sink state, then
+     * wake HPM0 back to S0 ("SSPS 0").
      */
     if (Port->ProxyUsb4Only) {
         if (!plugPresent) {
             Port->ProxyPlugSettleTicks = 0u;
             Port->ProxyUfpSwapAttempts = 0u;
             Port->ProxyUfpSwapCooldown = 0u;
+            if (Port->ProxyUnplugStreakTicks < 100u) {
+                Port->ProxyUnplugStreakTicks++;
+            }
+            if (Port->ProxyUnplugStreakTicks >= 2u) {
+                Port->ProxyGaidAttempted = FALSE;
+            }
         } else {
+            Port->ProxyUnplugStreakTicks = 0u;
             BOOLEAN usb4OrTbt = ((dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u);
             BOOLEAN isDfp     = ((status & ACE3_STATUS_DATA_ROLE_DFP) != 0u);
             BOOLEAN isSrc     = ((status & ACE3_STATUS_PORT_ROLE_SRC) != 0u);
@@ -1630,7 +1681,8 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                     Port->ProxyPlugSettleTicks++;
                 } else if (Port->ProxyUfpSwapCooldown > 0u) {
                     Port->ProxyUfpSwapCooldown--;
-                } else if (Port->ProxyUfpSwapAttempts < 4u) {
+                } else if (Port->ProxyUfpSwapAttempts < 3u) {
+                    BOOLEAN swappedToSinkThisTick = FALSE;
                     uint8_t swOut[16] = { 0 };
                     NTSTATUS swSt = Ace3Exec4cc(Ctx, Port, "SWUF", NULL, 0, swOut, sizeof(swOut));
                     Port->ProxyUfpSwapAttempts++;
@@ -1645,6 +1697,8 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                     flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
                     isDfp       = (status & ACE3_STATUS_DATA_ROLE_DFP) != 0;
                     isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
+                    usb2Conn    = (dataStatus & ACE3_DS_USB2_CONN) != 0u;
+                    usb4OrTbt   = (dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u;
 
                     if (plugPresent && isDfp && isSrc &&
                         (!NT_SUCCESS(swSt) || (swOut[0] & 0x0Fu) != 0u)) {
@@ -1654,12 +1708,47 @@ static void PollOnePortLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx, PAPPLE_TYPEC_PORT
                                   "port%u (proxy-usb4): SWUF did not flip SRC/DFP; issued SWSk st=0x%08x rc=0x%02x\n",
                                   Port->PortIndex, prSt, prOut[0] & 0x0Fu);
                         if (NT_SUCCESS(prSt) && (prOut[0] & 0x0Fu) == 0u) {
+                            swappedToSinkThisTick = TRUE;
                             Port->ProxyUfpSwapCooldown = 1u; /* follow up with SWUF on next tick */
                         }
                         (void)Ace3ReadReg(Ctx, Port, ACE3_REG_STATUS, (uint8_t *)&status, 4);
                         (void)Ace3ReadReg(Ctx, Port, ACE3_REG_DATA_STATUS, (uint8_t *)&dataStatus, 4);
                         plugPresent = (status & ACE3_STATUS_PLUG_PRESENT) != 0;
                         flipped     = (status & ACE3_STATUS_PLUG_FLIPPED) != 0;
+                        isDfp       = (status & ACE3_STATUS_DATA_ROLE_DFP) != 0;
+                        isSrc       = (status & ACE3_STATUS_PORT_ROLE_SRC) != 0;
+                        usb2Conn    = (dataStatus & ACE3_DS_USB2_CONN) != 0u;
+                        usb4OrTbt   = (dataStatus & (ACE3_DS_USB4_CONN | ACE3_DS_TBT_CONN)) != 0u;
+                    }
+
+                    /*
+                     * If SWUF was rejected in SNK/DFP (partner is sourcing VBUS, such as
+                     * an awake peer Mac) after at least two SWUF attempts without a fresh
+                     * SWSk transition on this tick, issue one bounded HPM cold reset
+                     * ("Gaid") for this physical attach. Bus-powered peripherals (SRC/DFP)
+                     * never enter this path.
+                     */
+                    if (!swappedToSinkThisTick && Port->ProxyUfpSwapAttempts >= 2u &&
+                        plugPresent && isDfp && !isSrc && usb2Conn && !usb4OrTbt &&
+                        !Port->ProxyGaidAttempted && Ctx->AuraUsbProxyCtlSupported) {
+                        NTSTATUS gaidSt = Ace3WriteReg(Ctx, Port, ACE3_REG_CMD1, (const uint8_t *)"Gaid", 4);
+                        TYPEC_LOG(DPFLTR_INFO_LEVEL,
+                                  "port%u (proxy-usb4): SWUF rejected in SNK/DFP; issued bounded HPM cold reset (Gaid) st=0x%08x\n",
+                                  Port->PortIndex, gaidSt);
+                        if (NT_SUCCESS(gaidSt)) {
+                            Port->HpmAwake             = FALSE;
+                            Port->ProxyGaidAttempted   = TRUE;
+                            Port->ProxyGaidNeedsWake   = TRUE;
+                            Port->ProxyGaidWaitTicks   = 6u; /* ~1.5 s settle before SSPS 0 */
+                            Port->ProxyGaidWakeRetries = 0u;
+                            Port->ProxyUfpSwapAttempts = 3u;
+                            Port->ProxyUfpSwapCooldown = 0u;
+                            if (Port->ProxyUsb2State != 0u) {
+                                Port->ProxyUsb2State = 0u;
+                                NotifyAuraUsbProxyCtl(Ctx, AURA_USB_PROXY_CTL_DETACH);
+                            }
+                            return;
+                        }
                     }
                 }
             }
@@ -2123,9 +2212,11 @@ VOID AppleTypeCEvtIoDeviceControl(
                 in->DataInLen > sizeof(in->DataIn)) {
                 status = STATUS_INVALID_PARAMETER;
             } else {
+                /* METHOD_BUFFERED aliases input and output SystemBuffer; snapshot request first. */
+                APPLE_TYPEC_CMD_REQUEST req = *in;
                 RtlZeroMemory(out, sizeof(*out));
-                NTSTATUS cmdSt = Ace3Exec4cc(ctx, &ctx->Ports[in->PortIndex], in->FourCc,
-                                             in->DataInLen ? in->DataIn : NULL, in->DataInLen,
+                NTSTATUS cmdSt = Ace3Exec4cc(ctx, &ctx->Ports[req.PortIndex], req.FourCc,
+                                             req.DataInLen ? req.DataIn : NULL, req.DataInLen,
                                              out->DataOut, sizeof(out->DataOut));
                 out->Status = (uint32_t)cmdSt;
                 out->DataOutLen = NT_SUCCESS(cmdSt) ? sizeof(out->DataOut) : 0;
@@ -2365,10 +2456,15 @@ static void ResetPortsAfterColdBootLocked(PAPPLE_TYPEC_DEVICE_CONTEXT Ctx) {
         port->ReconfigCount         = 0u;
         port->ModeRetryCooldown     = 0u;
         port->LastFailedDesiredMode = APPLE_TYPEC_MODE_AUTO;
-        port->ProxyPlugSettleTicks  = 0u;
-        port->ProxyUfpSwapAttempts  = 0u;
-        port->ProxyUfpSwapCooldown  = 0u;
-        port->ProxyUsb2State        = 0u;
+        port->ProxyPlugSettleTicks   = 0u;
+        port->ProxyUfpSwapAttempts   = 0u;
+        port->ProxyUfpSwapCooldown   = 0u;
+        port->ProxyUnplugStreakTicks = 0u;
+        port->ProxyGaidWaitTicks     = 0u;
+        port->ProxyGaidWakeRetries   = 0u;
+        port->ProxyGaidAttempted     = FALSE;
+        port->ProxyGaidNeedsWake     = FALSE;
+        port->ProxyUsb2State         = 0u;
         port->DpAuxOn               = FALSE;
         port->DpXbarRouted          = FALSE;
         port->DpXbarLinkUp          = FALSE;
@@ -2428,6 +2524,9 @@ NTSTATUS AppleTypeCEvtDeviceD0Entry(WDFDEVICE Device, WDF_POWER_DEVICE_STATE Pre
                 uint8_t s0 = 0;
                 (void)Ace3Exec4cc(ctx, port, "SSPS", &s0, 1, NULL, 0);
             }
+            port->ProxyGaidNeedsWake   = FALSE;
+            port->ProxyGaidWaitTicks   = 0u;
+            port->ProxyGaidWakeRetries = 0u;
         }
         PollOnePortLocked(ctx, port, TRUE);
     }
