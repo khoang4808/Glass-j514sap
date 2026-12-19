@@ -616,6 +616,9 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
 {
     WDFDEVICE device = (WDFDEVICE)WdfTimerGetParentObject(Timer);
     PNTASI_MCA_ADAPTER adapter = AppleMcaAdapterFromDevice(device);
+    NTASI_MCA_PACKET_NOTIFY notifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
+    ULONG notifyCount = 0u;
+    ULONG ni;
     BOOLEAN enqueueJackPoll = FALSE;
 
     if (adapter == NULL) {
@@ -644,7 +647,23 @@ static VOID AppleMcaCaptureTimerFunc(WDFTIMER Timer)
             enqueueJackPoll = TRUE;
         }
     }
+    notifyCount = adapter->PendingNotifyCount;
+    if (notifyCount > NTASI_MCA_MAX_PENDING_NOTIFIES) {
+        notifyCount = NTASI_MCA_MAX_PENDING_NOTIFIES;
+    }
+    if (notifyCount > 0u) {
+        RtlCopyMemory(notifies, adapter->PendingNotifies,
+                      notifyCount * sizeof(notifies[0]));
+        adapter->PendingNotifyCount = 0u;
+    }
     WdfSpinLockRelease(adapter->CaptureLock);
+
+    for (ni = 0u; ni < notifyCount; ni++) {
+        (VOID)AcxRtStreamNotifyPacketComplete((ACXSTREAM)notifies[ni].Stream,
+                                              notifies[ni].Packet,
+                                              notifies[ni].Qpc);
+        WdfObjectDereference((WDFOBJECT)notifies[ni].Stream);
+    }
 
     if (enqueueJackPoll) {
         WdfWorkItemEnqueue(adapter->JackPollWork);

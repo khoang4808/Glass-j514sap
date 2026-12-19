@@ -319,9 +319,20 @@ ULONG AppleMcaAcxRenderFetchLocked(PNTASI_MCA_ADAPTER Adapter, BOOLEAN Headphone
                 ctx->ReadOffset = 0;
             }
             /* The 0-based index of the packet that just finished, which is the
-             * one before the new current packet. */
-            (VOID)AcxRtStreamNotifyPacketComplete(ctx->Stream, completed,
-                                                  ctx->LastPacketQpc);
+             * one before the new current packet.  Defer the notification until
+             * CaptureLock is released so audiosrv does not spin on CaptureLock
+             * while the FIR crossover finishes. */
+            if (Adapter->PendingNotifyCount < NTASI_MCA_MAX_PENDING_NOTIFIES) {
+                NTASI_MCA_PACKET_NOTIFY *pn =
+                    &Adapter->PendingNotifies[Adapter->PendingNotifyCount++];
+                WdfObjectReference(ctx->Stream);
+                pn->Stream = ctx->Stream;
+                pn->Packet = completed;
+                pn->Qpc = ctx->LastPacketQpc;
+            } else {
+                (VOID)AcxRtStreamNotifyPacketComplete(ctx->Stream, completed,
+                                                      ctx->LastPacketQpc);
+            }
         }
     }
 

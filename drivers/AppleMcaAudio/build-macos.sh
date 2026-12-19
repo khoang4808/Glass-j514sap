@@ -36,7 +36,7 @@ includes=(
     /I "$sdk_include/shared" /I "$sdk_include/ucrt" /I "$driver" /I "$driver/../../common/adt"
 )
 flags=(
-    --target=aarch64-pc-windows-msvc /nologo /c /W4 /WX /kernel /GS-
+    --target=aarch64-pc-windows-msvc /nologo /c /O2 /W4 /WX /kernel /GS-
     /guard:cf /Zl /clang:-Wno-unknown-pragmas
     /clang:-Wno-ignored-attributes /clang:-Wno-nonportable-include-path
     /clang:-Wno-ignored-pragma-intrinsic /clang:-Wno-pragma-pack
@@ -70,6 +70,7 @@ sources=(
     "$driver/AppleMcaDmaCore.c"
     "$driver/AppleMcaCaptureCore.c"
     "$driver/AppleMcaRenderCore.c"
+    "$driver/AppleMcaCrossoverCore.c"
     "$driver/AppleMcaSgv2Core.c"
     "$driver/AppleMcaHw.c"
     "$driver/AppleMcaSpeakerSafety.c"

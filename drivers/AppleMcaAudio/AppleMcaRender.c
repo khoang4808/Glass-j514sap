@@ -187,6 +187,7 @@ NTSTATUS AppleMcaRenderStart(PNTASI_MCA_ADAPTER Adapter, ULONG SampleRate)
     ren->MixBufferFrames = NTASI_MCA_RENDER_PERIOD_FRAMES;
     ren->StereoBuffer = ren->MixBuffer + (SIZE_T)NTASI_MCA_RENDER_PERIOD_FRAMES *
                                              desc->channels;
+    ntasi_mca_crossover_reset(&ren->Crossover);
 
     status = AppleMcaDmaConfigureRender(Adapter, ren, auth);
     if (!NT_SUCCESS(status)) {
@@ -789,10 +790,17 @@ VOID AppleMcaRenderFillPeriodLocked(PNTASI_MCA_ADAPTER Adapter,
         return;
     }
 
+#if defined(NTASI_MCA_CROSSOVER_ENABLED) && NTASI_MCA_CROSSOVER_ENABLED
+    if (ntasi_mca_crossover_map_stereo_to_amps(
+            &Ren->Crossover, stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
+            (size_t)Ren->MixBufferFrames * Ren->Desc->channels) !=
+        NTASI_MCA_RENDER_OK) {
+#else
     if (ntasi_mca_render_map_stereo_to_amps(
             stereo, NTASI_MCA_RENDER_PERIOD_FRAMES, Ren->MixBuffer,
             (size_t)Ren->MixBufferFrames * Ren->Desc->channels) !=
         NTASI_MCA_RENDER_OK) {
+#endif
         RtlZeroMemory((PUCHAR)Ren->BufferVa + Offset, period_bytes);
         Adapter->Telemetry.RenderMapFailures++;
         return;

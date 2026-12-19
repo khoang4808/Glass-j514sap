@@ -38,6 +38,7 @@
 #include "AppleMcaDmaCore.h"
 #include "AppleMcaIoctl.h"
 #include "AppleMcaRenderCore.h"
+#include "AppleMcaCrossoverCore.h"
 #include "AppleMcaSgv2Core.h"
 #include "AppleAtspCore.h"
 #include "AppleNcoCore.h"
@@ -206,8 +207,9 @@
 #define NTASI_MCA_MIC_PERIODS       4u
 
 /* How often the capture rings are drained.  There is no interrupt: see
- * README.md, "No interrupt by design". */
-#define NTASI_MCA_CAPTURE_TIMER_MS 4u
+ * README.md, "No interrupt by design".  2 ms divides the 10 ms (480-frame)
+ * render period evenly, eliminating the 8/12 ms notification beat. */
+#define NTASI_MCA_CAPTURE_TIMER_MS 2u
 
 /* ---- render geometry --------------------------------------------------- */
 
@@ -227,7 +229,7 @@
 #define NTASI_MCA_RENDER_PERIODS       8u
 #define NTASI_MCA_HEADPHONE_PERIOD_FRAMES 240u
 #define NTASI_MCA_HEADPHONE_PERIODS       8u
-#define NTASI_MCA_JACK_POLL_TICKS         25u /* 25 * 4 ms = 100 ms */
+#define NTASI_MCA_JACK_POLL_TICKS         50u /* 50 * 2 ms = 100 ms */
 
 /*
  * The snapshot holds exactly one DMA period, so a verifier never has to
@@ -389,7 +391,16 @@ typedef struct _NTASI_MCA_RENDER {
     /* How many periods have been handed to the controller.  Used to decide
      * how far ahead of the hardware the refill is allowed to get. */
     ULONG64 PeriodsQueued;
+    struct ntasi_mca_crossover_state Crossover;
 } NTASI_MCA_RENDER, *PNTASI_MCA_RENDER;
+
+#define NTASI_MCA_MAX_PENDING_NOTIFIES 16u
+
+typedef struct _NTASI_MCA_PACKET_NOTIFY {
+    PVOID     Stream;     /* ACXSTREAM, referenced while queued */
+    ULONG     Packet;
+    ULONGLONG Qpc;
+} NTASI_MCA_PACKET_NOTIFY;
 
 /* Adapter-wide context, allocated by AddDevice and shared with the miniports. */
 typedef struct _NTASI_MCA_ADAPTER {
@@ -556,6 +567,10 @@ typedef struct _NTASI_MCA_ADAPTER {
     PVOID               AcxHeadphoneStreamContext;
     PVOID               AcxHeadphoneJack;
     BOOLEAN             AcxHeadphoneStreamRunning;
+
+    /* Deferred WaveRT packet-complete notifications flushed after CaptureLock release. */
+    NTASI_MCA_PACKET_NOTIFY PendingNotifies[NTASI_MCA_MAX_PENDING_NOTIFIES];
+    ULONG                   PendingNotifyCount;
 
     WDFSPINLOCK         HwLock;
     NTASI_MCA_TELEMETRY Telemetry;

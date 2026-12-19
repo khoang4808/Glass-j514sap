@@ -37,7 +37,7 @@ Signature = "$WINDOWS NT$"
 Class = MEDIA
 ClassGuid = {4D36E96C-E325-11CE-BFC1-08002BE10318}
 Provider = %ProviderName%
-DriverVer = 12/18/2026,0.4.7.1
+DriverVer = 12/19/2026,0.4.7.6
 CatalogFile = AppleMcaAudio.cat
 PnpLockdown = 1
 
